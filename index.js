@@ -354,6 +354,15 @@ function saveMaxAccepted() {
   try { fs.writeFileSync(MAX_ACCEPT_STORE, JSON.stringify(maxAccepted)); } catch(e) { console.warn('max accept store:', e.message); }
 }
 
+// ID карточек заказов сохраняем отдельно от принятых заказов: удалить карточку
+// при отмене нужно даже тогда, когда курьер ещё не нажимал «Принять заказ».
+const MAX_CARD_STORE = process.env.MAX_CARD_STORE || (fs.existsSync('/data') ? '/data/max-order-cards.json' : './max-order-cards.json');
+let maxOrderCards = {}; // msOrderId → { mid, name, at }
+try { maxOrderCards = JSON.parse(fs.readFileSync(MAX_CARD_STORE, 'utf8')) || {}; } catch(e) {}
+function saveMaxOrderCards() {
+  try { fs.writeFileSync(MAX_CARD_STORE, JSON.stringify(maxOrderCards)); } catch(e) { console.warn('max card store:', e.message); }
+}
+
 // Адрес доставки: сначала поле shipmentAddress, запасной вариант — строка «Адрес:» из комментария
 function orderAddress(o) {
   if (o.shipmentAddress) return o.shipmentAddress;
@@ -401,7 +410,41 @@ async function maxSendNewOrder(o) {
     ]] } }]
   });
   const mid = resp && resp.message && resp.message.body && resp.message.body.mid;
+  if (mid) {
+    maxOrderCards[o.id] = { mid, name: o.name || '', at: Date.now() };
+    // Храним только последние 2000 карточек, чтобы файл не рос бесконечно.
+    const ids = Object.keys(maxOrderCards);
+    if (ids.length > 2000) {
+      ids.sort((a, b) => (maxOrderCards[a].at || 0) - (maxOrderCards[b].at || 0));
+      for (const id of ids.slice(0, ids.length - 2000)) delete maxOrderCards[id];
+    }
+    saveMaxOrderCards();
+  }
   console.log('MAX: карточка заказа', o.name, 'отправлена, mid', mid);
+  return true;
+}
+
+// Отменённый заказ исчезает из канала курьеров вместе с кнопками.
+async function maxDeleteOrderCard(o) {
+  if (!maxEnabled()) return false;
+  const card = maxOrderCards[o.id] || {};
+  const accepted = maxAccepted[o.id] || {};
+  const mid = card.mid || accepted.msgId;
+  if (!mid) {
+    console.log('MAX cancel: карточка заказа', o.name || o.id, 'была отправлена до сохранения ID');
+    return false;
+  }
+  try {
+    const resp = await maxApi('DELETE', '/messages', { message_id: mid });
+    if (resp && resp.success === false && !/not[._]found/i.test(resp.code || resp.message || '')) {
+      throw new Error('MAX delete: ' + JSON.stringify(resp).slice(0, 200));
+    }
+  } catch(e) {
+    if (e.status !== 404) throw e; // 404 — сообщение уже удалено вручную
+  }
+  delete maxOrderCards[o.id];
+  saveMaxOrderCards();
+  console.log('MAX cancel: карточка заказа', o.name || o.id, 'удалена');
   return true;
 }
 
@@ -2367,6 +2410,13 @@ async function watchOrderStatuses() {
             if (await maxSendNewOrder(o)) console.log('MAX: заказ', o.name, '→ канал курьеров');
           } catch(e) { console.warn('MAX send:', e.message); }
         }
+      }
+
+      // Отмена приоритетнее обычных уведомлений: карточка должна исчезнуть
+      // независимо от того, успел курьер принять заказ или нет.
+      if (orderWatchBaseline && stage === 0 && prev !== 0) {
+        try { await maxDeleteOrderCard(o); }
+        catch(e) { console.warn('MAX cancel:', e.message); }
       }
 
       if (!orderWatchBaseline) continue;                  // первый прогон — только запоминаем
