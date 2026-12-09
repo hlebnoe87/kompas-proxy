@@ -486,7 +486,7 @@ function orderPayLine(o) {
     return '💵 Оплата: наличными' + (pay.total ? ' — взять с клиента ' + pay.total + ' ₽' : '');
   }
   if (pay.method) {
-    return '💳 Оплата: ' + pay.method + (pay.total ? ' (' + pay.total + ' ₽ — оплачено)' : '');
+    return '💳 Оплата: ' + pay.method + (pay.total ? ' (' + pay.total + ' ₽)' : '');
   }
   if (pay.total) return '💰 К оплате: ' + pay.total + ' ₽';
   return '💳 Оплата: не указана';
