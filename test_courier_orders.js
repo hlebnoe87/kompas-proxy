@@ -53,6 +53,7 @@ vm.createContext(context);
 for (const name of [
   'orderAddress', 'orderDeliveryTime', 'orderClientComment', 'orderPayInfo',
   'orderPayLine', 'maxSendNewOrder', 'maxDeleteOrderCard',
+  'orderShipmentSum', 'formatOrderMoney', 'maxNotifyShipmentSum',
   'stageFromStateName', 'maxReconcileDisappearedOrders',
 ]) vm.runInContext(extractFunction(name), context);
 
@@ -117,7 +118,46 @@ for (const name of [
   assert(context.maxOrderCards.retry);
   assert(context.previousWatchOrderIds.has('retry'));
 
-  console.log('OK: время, комментарий, отмена, удаление и защита от ошибочного удаления проверены.');
+  // После сборки: суммируем все отгрузки и сообщаем только об изменении суммы.
+  context.msFetchLimited = async url => {
+    calls.fetched.push(url);
+    if (url.includes('/order-sum?')) return {
+      ok: true, status: 200,
+      json: async () => ({
+        id: 'order-sum', name: '1006', sum: 250000,
+        demands: [{ sum: 200000 }, { meta: { href: 'https://example.test/entity/demand/2' } }],
+      }),
+    };
+    if (url === 'https://example.test/entity/demand/2') return {
+      ok: true, status: 200, json: async () => ({ sum: 37550 }),
+    };
+    throw new Error('Неожиданный запрос отгрузки: ' + url);
+  };
+  assert.strictEqual(context.formatOrderMoney(250050), '2 500,50');
+  assert.strictEqual(context.formatOrderMoney(250000), '2 500');
+  assert.strictEqual(await context.maxNotifyShipmentSum({ id: 'order-sum', name: '1006', sum: 250000 }), true);
+  const shipmentText = calls.sent[calls.sent.length - 1];
+  assert(shipmentText.includes('Заказ № 1006 собран'));
+  assert(shipmentText.includes('Фактическая сумма отгрузки: 2 375,50 ₽'));
+  assert(shipmentText.includes('Первоначальная сумма заказа: 2 500 ₽'));
+  assert(calls.fetched.includes('https://example.test/entity/demand/2'));
+
+  context.msFetchLimited = async () => ({
+    ok: true, status: 200,
+    json: async () => ({ sum: 250000, demands: [{ sum: 250000 }] }),
+  });
+  const sentBeforeSameSum = calls.sent.length;
+  assert.strictEqual(await context.maxNotifyShipmentSum({ id: 'same-sum', name: '1007' }), false);
+  assert.strictEqual(calls.sent.length, sentBeforeSameSum);
+
+  context.msFetchLimited = async () => ({
+    ok: true, status: 200, json: async () => ({ sum: 250000, demands: [] }),
+  });
+  assert.strictEqual(await context.maxNotifyShipmentSum({ id: 'no-demand', name: '1008' }), false);
+  assert.strictEqual(calls.sent.length, sentBeforeSameSum);
+  assert(source.includes('if (prev === 2 && assemblyDone) maxShipmentSumPending.add(o.id);'));
+
+  console.log('OK: время, комментарий, отмена, удаление и фактическая сумма отгрузки проверены.');
 })().catch(error => {
   console.error(error);
   process.exit(1);

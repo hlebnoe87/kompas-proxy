@@ -563,6 +563,48 @@ async function maxDeleteOrderCard(o) {
   return true;
 }
 
+// Фактическая сумма всех отгрузок заказа. МойСклад хранит денежные суммы в копейках.
+async function orderShipmentSum(o) {
+  const r = await msFetchLimited(MS_API + '/entity/customerorder/' + o.id + '?expand=demands', { headers: msAuthHeaders() });
+  if (!r.ok) throw new Error('MS demands HTTP ' + r.status);
+  const full = await r.json();
+  const demands = full.demands || [];
+  if (!demands.length) return null;
+  for (const d of demands) {
+    if (typeof d.sum !== 'number' && d.meta && d.meta.href) {
+      const dr = await msFetchLimited(d.meta.href, { headers: msAuthHeaders() });
+      if (dr.ok) {
+        const dd = await dr.json();
+        if (typeof dd.sum === 'number') d.sum = dd.sum;
+      }
+    }
+  }
+  return {
+    actual: demands.reduce((sum, d) => sum + (typeof d.sum === 'number' ? d.sum : 0), 0),
+    original: typeof full.sum === 'number' ? full.sum : (o.sum || 0)
+  };
+}
+
+function formatOrderMoney(kop) {
+  const rub = Math.floor(kop / 100);
+  const remainder = Math.abs(Math.round(kop)) % 100;
+  return String(rub).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + (remainder ? ',' + String(remainder).padStart(2, '0') : '');
+}
+
+// После сборки сообщаем курьерам только об изменении суммы — без лишних сообщений при совпадении.
+async function maxNotifyShipmentSum(o) {
+  if (!maxEnabled()) return false;
+  const shipment = await orderShipmentSum(o);
+  if (!shipment || shipment.actual === shipment.original) return false;
+  await maxApi('POST', '/messages', { chat_id: MAX_CHAT_ID }, {
+    text: '📦 Заказ № ' + (o.name || '—') + ' собран\n' +
+          '💰 Фактическая сумма отгрузки: ' + formatOrderMoney(shipment.actual) + ' ₽\n' +
+          'Первоначальная сумма заказа: ' + formatOrderMoney(shipment.original) + ' ₽'
+  });
+  console.log('MAX: фактическая сумма заказа', o.name, shipment.original, '→', shipment.actual);
+  return true;
+}
+
 // Разбор нажатий кнопок в канале: «Принять заказ» и «Заказ доставлен»
 async function maxHandleCallback(cb, message) {
   const callbackId = cb && cb.callback_id;
@@ -2485,6 +2527,7 @@ const ORDER_MSG = {
 
 // Следим за сменой статуса активных заказов и шлём уведомление в Telegram
 const orderStageSeen = new Map(); // orderId → последняя замеченная стадия
+const maxShipmentSumPending = new Set(); // повторяем сообщение о сумме после временного сбоя
 let previousWatchOrderIds = new Set(); // ID из прошлой выборки — для обнаружения удалённых заказов
 
 // Если заказ исчез из последних 100, уточняем его напрямую: удалять карточку можно
@@ -2571,6 +2614,19 @@ async function watchOrderStatuses() {
       }
 
       if (!orderWatchBaseline) continue;                  // первый прогон — только запоминаем
+
+      // Окончание сборки: «В пути» или «Подтвердить оплату» (постоплата).
+      // При сбое API оставляем заказ в очереди и повторяем на следующем проходе.
+      const assemblyDone = stage === 3 || stage === 5;
+      if (prev === 2 && assemblyDone) maxShipmentSumPending.add(o.id);
+      if (!assemblyDone) maxShipmentSumPending.delete(o.id);
+      if (maxShipmentSumPending.has(o.id)) {
+        try {
+          await maxNotifyShipmentSum(o);
+          maxShipmentSumPending.delete(o.id);
+        } catch(e) { console.warn('MAX shipment sum:', o.name, e.message); }
+      }
+
       if (prev === undefined || prev === stage) continue; // нет смены статуса
       changed++;
       const make = ORDER_MSG[stage];
