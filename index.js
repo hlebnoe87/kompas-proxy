@@ -492,14 +492,29 @@ function orderPayLine(o) {
   return '💳 Оплата: не указана';
 }
 
+// Точное время доставки, которое клиент указал в чат-боте.
+function orderDeliveryTime(o) {
+  const m = (o.description || '').match(/(?:^|\n)Время доставки:[ \t]*([^\r\n]+)/);
+  return m ? m[1].trim() : 'Как можно скорее';
+}
+
+// Комментарий клиента может состоять из нескольких строк; служебные отметки не захватываем.
+function orderClientComment(o) {
+  const m = (o.description || '').match(/(?:^|\n)Комментарий клиента:[ \t]*([\s\S]*?)(?=\n(?:❌ Причина отмены|🛵 Курьер:)|$)/);
+  return m ? m[1].trim() : '';
+}
+
 // Карточка нового заказа в канал курьеров с кнопкой «Принять заказ»
 async function maxSendNewOrder(o) {
   if (!maxEnabled()) return false;
   const agent = o.agent || {};
+  const comment = orderClientComment(o);
   const text = '🆕 Новый заказ № ' + (o.name || '—') + '\n\n' +
                '👤 ' + (agent.name || 'Клиент') + '\n' +
                '📞 ' + (agent.phone || '—') + '\n' +
                '📍 ' + orderAddress(o) + '\n' +
+               '🕒 Время доставки: ' + orderDeliveryTime(o) + '\n' +
+               (comment ? '💬 Комментарий: ' + comment + '\n' : '') +
                orderPayLine(o);
   const resp = await maxApi('POST', '/messages', { chat_id: MAX_CHAT_ID }, {
     text,
@@ -522,7 +537,7 @@ async function maxSendNewOrder(o) {
   return true;
 }
 
-// Отменённый заказ исчезает из канала курьеров вместе с кнопками.
+// Отменённый или удалённый в МойСклад заказ исчезает из канала курьеров вместе с кнопками.
 async function maxDeleteOrderCard(o) {
   if (!maxEnabled()) return false;
   const card = maxOrderCards[o.id] || {};
@@ -542,7 +557,9 @@ async function maxDeleteOrderCard(o) {
   }
   delete maxOrderCards[o.id];
   saveMaxOrderCards();
-  console.log('MAX cancel: карточка заказа', o.name || o.id, 'удалена');
+  delete maxAccepted[o.id];
+  saveMaxAccepted();
+  console.log('MAX: карточка заказа', o.name || o.id, 'удалена из канала курьеров');
   return true;
 }
 
@@ -2468,6 +2485,41 @@ const ORDER_MSG = {
 
 // Следим за сменой статуса активных заказов и шлём уведомление в Telegram
 const orderStageSeen = new Map(); // orderId → последняя замеченная стадия
+let previousWatchOrderIds = new Set(); // ID из прошлой выборки — для обнаружения удалённых заказов
+
+// Если заказ исчез из последних 100, уточняем его напрямую: удалять карточку можно
+// только после подтверждённого 404. Заказ, который просто вышел за пределы выборки, не трогаем.
+async function maxReconcileDisappearedOrders(rows) {
+  const currentIds = new Set(rows.map(o => o.id));
+  const disappeared = [...previousWatchOrderIds].filter(id => !currentIds.has(id));
+  const nextIds = new Set(currentIds);
+  for (const id of disappeared) {
+    try {
+      const r = await msFetchLimited(MS_API + '/entity/customerorder/' + id + '?expand=state,agent', { headers: msAuthHeaders() });
+      if (r.status === 404) {
+        const name = (maxOrderCards[id] || {}).name || id;
+        await maxDeleteOrderCard({ id, name });
+        orderStageSeen.delete(id);
+        console.log('MAX: заказ', name, 'удалён в МойСклад — карточка удалена');
+        continue;
+      }
+      if (r.ok) {
+        const o = await r.json();
+        if (stageFromStateName(o.state && o.state.name) === 0) {
+          await maxDeleteOrderCard(o);
+          orderStageSeen.set(id, 0);
+          continue;
+        }
+      }
+    } catch(e) {
+      console.warn('MAX deleted-order check:', id, e.message);
+    }
+    // Сетевую ошибку или выпавший из выборки активный заказ проверим ещё раз.
+    nextIds.add(id);
+  }
+  previousWatchOrderIds = nextIds;
+}
+
 let orderWatchBaseline = false;   // первый прогон — базовая линия (без рассылки)
 // Push сборщикам о новых заказах: помним, о каких уже уведомили
 const ST_ACCEPTED = '6b9511c9-02a8-11ed-0a80-073c00232c39';
@@ -2510,9 +2562,10 @@ async function watchOrderStatuses() {
         }
       }
 
-      // Отмена приоритетнее обычных уведомлений: карточка должна исчезнуть
-      // независимо от того, успел курьер принять заказ или нет.
-      if (orderWatchBaseline && stage === 0 && prev !== 0) {
+      // Отмена приоритетнее обычных уведомлений. Если удаление ранее не удалось,
+      // сохранённая карточка заставит нас повторить попытку на следующем проходе.
+      const hasCourierCard = !!((maxOrderCards[o.id] || {}).mid || (maxAccepted[o.id] || {}).msgId);
+      if (stage === 0 && (prev !== 0 || hasCourierCard)) {
         try { await maxDeleteOrderCard(o); }
         catch(e) { console.warn('MAX cancel:', e.message); }
       }
@@ -2534,6 +2587,7 @@ async function watchOrderStatuses() {
       const pushed = await sendPushToClient(agentIdFromOrder(o), 'Компас.Доставка', text);
       if (pushed) { sent += pushed; console.log('PUSH notify:', o.name, '→ stage', stage, '×' + pushed); }
     }
+    await maxReconcileDisappearedOrders(rows);
     orderWatchBaseline = true;
     // Чистим карту от заказов, которые вышли за пределы последних 100 — иначе росла бесконечно
     if (orderStageSeen.size > 500) {
