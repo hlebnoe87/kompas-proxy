@@ -444,21 +444,36 @@ async function maxApi(method, path, query, body) {
   return data;
 }
 
-// Кто какой заказ принял — переживает перезапуск (хранилище рядом с push-подписками)
-const MAX_ACCEPT_STORE = process.env.MAX_ACCEPT_STORE || (fs.existsSync('/data') ? '/data/max-accepted.json' : './max-accepted.json');
+// На Timeweb рабочая директория контейнера может быть доступна только для чтения.
+// Если постоянный том /data не подключён, используем гарантированно доступный /tmp;
+// для сохранения между перевыпусками контейнера можно задать MAX_STATE_DIR на том.
+const MAX_STATE_DIR = process.env.MAX_STATE_DIR ||
+  (fs.existsSync('/data') ? '/data' : require('path').join(require('os').tmpdir(), 'kompas-proxy-max'));
+try { fs.mkdirSync(MAX_STATE_DIR, { recursive: true }); } catch(e) { console.warn('MAX state dir:', e.message); }
+
+// Кто какой заказ принял — переживает перезапуск процесса в том же контейнере.
+const MAX_ACCEPT_STORE = process.env.MAX_ACCEPT_STORE || (MAX_STATE_DIR + '/max-accepted.json');
 let maxAccepted = {}; // msOrderId → { by, at, msgId }
 try { maxAccepted = JSON.parse(fs.readFileSync(MAX_ACCEPT_STORE, 'utf8')) || {}; } catch(e) {}
 function saveMaxAccepted() {
-  try { fs.writeFileSync(MAX_ACCEPT_STORE, JSON.stringify(maxAccepted)); } catch(e) { console.warn('max accept store:', e.message); }
+  try {
+    const tmp = MAX_ACCEPT_STORE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(maxAccepted), { mode: 0o600 });
+    fs.renameSync(tmp, MAX_ACCEPT_STORE);
+  } catch(e) { console.warn('max accept store:', e.message); }
 }
 
 // ID карточек заказов сохраняем отдельно от принятых заказов: удалить карточку
 // при отмене нужно даже тогда, когда курьер ещё не нажимал «Принять заказ».
-const MAX_CARD_STORE = process.env.MAX_CARD_STORE || (fs.existsSync('/data') ? '/data/max-order-cards.json' : './max-order-cards.json');
+const MAX_CARD_STORE = process.env.MAX_CARD_STORE || (MAX_STATE_DIR + '/max-order-cards.json');
 let maxOrderCards = {}; // msOrderId → { mid, name, at }
 try { maxOrderCards = JSON.parse(fs.readFileSync(MAX_CARD_STORE, 'utf8')) || {}; } catch(e) {}
 function saveMaxOrderCards() {
-  try { fs.writeFileSync(MAX_CARD_STORE, JSON.stringify(maxOrderCards)); } catch(e) { console.warn('max card store:', e.message); }
+  try {
+    const tmp = MAX_CARD_STORE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(maxOrderCards), { mode: 0o600 });
+    fs.renameSync(tmp, MAX_CARD_STORE);
+  } catch(e) { console.warn('max card store:', e.message); }
 }
 
 // Адрес доставки: сначала поле shipmentAddress, запасной вариант — строка «Адрес:» из комментария
