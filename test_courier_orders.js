@@ -20,7 +20,7 @@ function extractFunction(name) {
   throw new Error(`Функция ${name} не завершена`);
 }
 
-const calls = { sent: [], deleted: [], fetched: [] };
+const calls = { sent: [], deleted: [], edited: [], fetched: [] };
 const context = {
   console: { log() {}, warn() {} },
   MAX_CHAT_ID: 'couriers-test',
@@ -32,7 +32,11 @@ const context = {
   maxApi: async (method, path, query, body) => {
     if (method === 'POST' && path === '/messages') {
       calls.sent.push(body.text);
-      return { message: { body: { mid: 'message-new' } } };
+      return { message: { body: { mid: 'message-new-' + calls.sent.length } } };
+    }
+    if (method === 'PUT' && path === '/messages') {
+      calls.edited.push({ mid: query.message_id, ...body });
+      return { success: true };
     }
     if (method === 'DELETE') {
       calls.deleted.push(query.message_id);
@@ -52,8 +56,9 @@ const context = {
 vm.createContext(context);
 for (const name of [
   'orderAddress', 'orderDeliveryTime', 'orderClientComment', 'orderPayInfo',
-  'orderPayLine', 'maxSendNewOrder', 'maxDeleteOrderCard',
-  'orderShipmentSum', 'formatOrderMoney', 'maxNotifyShipmentSum',
+  'orderPayLine', 'orderCardText', 'orderCardAttachments', 'maxSendNewOrder',
+  'maxDeleteOrderCard', 'orderShipmentSum', 'formatOrderMoney',
+  'maxUpdateShipmentSumOnCard', 'maxNotifyShipmentSum',
   'stageFromStateName', 'maxReconcileDisappearedOrders',
 ]) vm.runInContext(extractFunction(name), context);
 
@@ -80,9 +85,9 @@ for (const name of [
   assert(cardText.includes('💬 Комментарий: Позвонить за 10 минут.\nКод домофона 12.'));
   assert(!cardText.includes('оплачено'));
 
-  context.maxAccepted['order-1'] = { msgId: 'message-new', by: 'Курьер' };
+  context.maxAccepted['order-1'] = { msgId: context.maxOrderCards['order-1'].mid, by: 'Курьер' };
   await context.maxDeleteOrderCard(order);
-  assert(calls.deleted.includes('message-new'));
+  assert(calls.deleted.includes(context.maxAccepted['order-1']?.msgId || 'message-new-1'));
   assert(!context.maxOrderCards['order-1']);
   assert(!context.maxAccepted['order-1']);
 
@@ -118,7 +123,7 @@ for (const name of [
   assert(context.maxOrderCards.retry);
   assert(context.previousWatchOrderIds.has('retry'));
 
-  // После сборки: суммируем все отгрузки и сообщаем только об изменении суммы.
+  // После сборки суммируем все отгрузки и обновляем сумму прямо в исходной карточке.
   context.msFetchLimited = async url => {
     calls.fetched.push(url);
     if (url.includes('/order-sum?')) return {
@@ -133,14 +138,33 @@ for (const name of [
     };
     throw new Error('Неожиданный запрос отгрузки: ' + url);
   };
+  const sumOrder = {
+    id: 'order-sum', name: '1006', sum: 250000,
+    shipmentAddress: 'ул. Ленина, 10',
+    agent: { name: 'Тестовый клиент', phone: '+7 900 000-00-00' },
+    description: 'Время доставки: 18:30\nОплата: Наличными курьеру\nК оплате: 2500 ₽',
+  };
+  await context.maxSendNewOrder(sumOrder);
+  context.maxAccepted['order-sum'] = { msgId: context.maxOrderCards['order-sum'].mid, by: 'Курьер' };
   assert.strictEqual(context.formatOrderMoney(250050), '2 500,50');
   assert.strictEqual(context.formatOrderMoney(250000), '2 500');
-  assert.strictEqual(await context.maxNotifyShipmentSum({ id: 'order-sum', name: '1006', sum: 250000 }), true);
+  assert.strictEqual(await context.maxNotifyShipmentSum(sumOrder), true);
+  const edited = calls.edited[calls.edited.length - 1];
+  assert(edited.text.includes('взять с клиента 2 375,50 ₽ · фактическая'));
+  assert(edited.text.includes('✅ Заказ принят курьером Курьер'));
+  assert.strictEqual(edited.attachments[0].payload.buttons[0][0].payload, 'delivered:order-sum');
   const shipmentText = calls.sent[calls.sent.length - 1];
   assert(shipmentText.includes('Заказ № 1006 собран'));
   assert(shipmentText.includes('Фактическая сумма отгрузки: 2 375,50 ₽'));
   assert(shipmentText.includes('Первоначальная сумма заказа: 2 500 ₽'));
   assert(calls.fetched.includes('https://example.test/entity/demand/2'));
+
+  // Повторная сверка той же отгрузки не редактирует карточку и не дублирует уведомление.
+  const editsBeforeRepeat = calls.edited.length;
+  const sentBeforeRepeat = calls.sent.length;
+  assert.strictEqual(await context.maxNotifyShipmentSum(sumOrder), false);
+  assert.strictEqual(calls.edited.length, editsBeforeRepeat);
+  assert.strictEqual(calls.sent.length, sentBeforeRepeat);
 
   context.msFetchLimited = async () => ({
     ok: true, status: 200,
@@ -155,9 +179,9 @@ for (const name of [
   });
   assert.strictEqual(await context.maxNotifyShipmentSum({ id: 'no-demand', name: '1008' }), false);
   assert.strictEqual(calls.sent.length, sentBeforeSameSum);
-  assert(source.includes('if (prev === 2 && assemblyDone) maxShipmentSumPending.add(o.id);'));
+  assert(source.includes('if (assemblyDone && hasCourierCard) maxShipmentSumPending.add(o.id);'));
 
-  console.log('OK: время, комментарий, отмена, удаление и фактическая сумма отгрузки проверены.');
+  console.log('OK: обновление суммы в карточке, сохранение кнопок, отмена и удаление проверены.');
 })().catch(error => {
   console.error(error);
   process.exit(1);

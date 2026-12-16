@@ -479,16 +479,20 @@ function orderPayInfo(o) {
   return { method, total };
 }
 
-// Строка оплаты для карточки: курьер должен сразу видеть, брать ли деньги с клиента
-function orderPayLine(o) {
+// Строка оплаты для карточки. После сборки сюда передаём фактическую сумму
+// отгрузки — курьер видит актуальную сумму в исходной карточке заказа.
+function orderPayLine(o, actualKop) {
   const pay = orderPayInfo(o);
+  const hasActual = typeof actualKop === 'number';
+  const total = hasActual ? formatOrderMoney(actualKop) : pay.total;
+  const actualMark = hasActual ? ' · фактическая' : '';
   if (/налич/i.test(pay.method)) {
-    return '💵 Оплата: наличными' + (pay.total ? ' — взять с клиента ' + pay.total + ' ₽' : '');
+    return '💵 Оплата: наличными' + (total ? ' — взять с клиента ' + total + ' ₽' + actualMark : '');
   }
   if (pay.method) {
-    return '💳 Оплата: ' + pay.method + (pay.total ? ' (' + pay.total + ' ₽)' : '');
+    return '💳 Оплата: ' + pay.method + (total ? ' (' + total + ' ₽' + actualMark + ')' : '');
   }
-  if (pay.total) return '💰 К оплате: ' + pay.total + ' ₽';
+  if (total) return '💰 К оплате: ' + total + ' ₽' + actualMark;
   return '💳 Оплата: не указана';
 }
 
@@ -504,27 +508,41 @@ function orderClientComment(o) {
   return m ? m[1].trim() : '';
 }
 
+function orderCardText(o, actualKop) {
+  const agent = o.agent || {};
+  const comment = orderClientComment(o);
+  return '🆕 Новый заказ № ' + (o.name || '—') + '\n\n' +
+         '👤 ' + (agent.name || 'Клиент') + '\n' +
+         '📞 ' + (agent.phone || '—') + '\n' +
+         '📍 ' + orderAddress(o) + '\n' +
+         '🕒 Время доставки: ' + orderDeliveryTime(o) + '\n' +
+         (comment ? '💬 Комментарий: ' + comment + '\n' : '') +
+         orderPayLine(o, actualKop);
+}
+
+function orderCardAttachments(orderId, accepted) {
+  if (accepted && accepted.delivered) return [];
+  if (accepted && accepted.by) {
+    return [{ type: 'inline_keyboard', payload: { buttons: [[
+      { type: 'callback', text: '📦 Заказ доставлен', payload: 'delivered:' + orderId }
+    ]] } }];
+  }
+  return [{ type: 'inline_keyboard', payload: { buttons: [[
+    { type: 'callback', text: '✅ Принять заказ', payload: 'accept:' + orderId }
+  ]] } }];
+}
+
 // Карточка нового заказа в канал курьеров с кнопкой «Принять заказ»
 async function maxSendNewOrder(o) {
   if (!maxEnabled()) return false;
-  const agent = o.agent || {};
-  const comment = orderClientComment(o);
-  const text = '🆕 Новый заказ № ' + (o.name || '—') + '\n\n' +
-               '👤 ' + (agent.name || 'Клиент') + '\n' +
-               '📞 ' + (agent.phone || '—') + '\n' +
-               '📍 ' + orderAddress(o) + '\n' +
-               '🕒 Время доставки: ' + orderDeliveryTime(o) + '\n' +
-               (comment ? '💬 Комментарий: ' + comment + '\n' : '') +
-               orderPayLine(o);
+  const text = orderCardText(o);
   const resp = await maxApi('POST', '/messages', { chat_id: MAX_CHAT_ID }, {
     text,
-    attachments: [{ type: 'inline_keyboard', payload: { buttons: [[
-      { type: 'callback', text: '✅ Принять заказ', payload: 'accept:' + o.id }
-    ]] } }]
+    attachments: orderCardAttachments(o.id)
   });
   const mid = resp && resp.message && resp.message.body && resp.message.body.mid;
   if (mid) {
-    maxOrderCards[o.id] = { mid, name: o.name || '', at: Date.now() };
+    maxOrderCards[o.id] = { mid, name: o.name || '', at: Date.now(), text, actualSum: null };
     // Храним только последние 2000 карточек, чтобы файл не рос бесконечно.
     const ids = Object.keys(maxOrderCards);
     if (ids.length > 2000) {
@@ -591,11 +609,36 @@ function formatOrderMoney(kop) {
   return String(rub).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + (remainder ? ',' + String(remainder).padStart(2, '0') : '');
 }
 
-// После сборки сообщаем курьерам только об изменении суммы — без лишних сообщений при совпадении.
+// Обновляем сумму в исходной карточке, сохраняя принятие/доставку и её кнопки.
+async function maxUpdateShipmentSumOnCard(o, shipment) {
+  const card = maxOrderCards[o.id] || {};
+  const accepted = maxAccepted[o.id] || {};
+  const mid = card.mid || accepted.msgId;
+  if (!mid || card.actualSum === shipment.actual) return false;
+  let text = orderCardText(o, shipment.actual);
+  if (accepted.by) text += '\n\n✅ Заказ принят курьером ' + accepted.by;
+  if (accepted.delivered) text += '\n📦 Доставлен курьером ' + accepted.delivered.by;
+  await maxApi('PUT', '/messages', { message_id: mid }, {
+    text,
+    attachments: orderCardAttachments(o.id, accepted)
+  });
+  maxOrderCards[o.id] = Object.assign({}, card, {
+    mid, name: o.name || card.name || '', at: card.at || Date.now(),
+    text, actualSum: shipment.actual
+  });
+  saveMaxOrderCards();
+  console.log('MAX: сумма в карточке заказа', o.name || o.id, 'обновлена →', shipment.actual);
+  return true;
+}
+
+// После сборки обновляем карточку; отдельное сообщение добавляем только при изменении суммы.
 async function maxNotifyShipmentSum(o) {
   if (!maxEnabled()) return false;
   const shipment = await orderShipmentSum(o);
-  if (!shipment || shipment.actual === shipment.original) return false;
+  if (!shipment) return false;
+  const previousActual = (maxOrderCards[o.id] || {}).actualSum;
+  const cardUpdated = await maxUpdateShipmentSumOnCard(o, shipment);
+  if (shipment.actual === shipment.original || previousActual === shipment.actual) return cardUpdated;
   await maxApi('POST', '/messages', { chat_id: MAX_CHAT_ID }, {
     text: '📦 Заказ № ' + (o.name || '—') + ' собран\n' +
           '💰 Фактическая сумма отгрузки: ' + formatOrderMoney(shipment.actual) + ' ₽\n' +
@@ -2615,10 +2658,11 @@ async function watchOrderStatuses() {
 
       if (!orderWatchBaseline) continue;                  // первый прогон — только запоминаем
 
-      // Окончание сборки: «В пути» или «Подтвердить оплату» (постоплата).
-      // При сбое API оставляем заказ в очереди и повторяем на следующем проходе.
+      // После сборки сверяем сумму отгрузки не только при смене статуса, но и
+      // на следующих проходах: если состав/сумму исправят позже, карточка тоже обновится.
+      // При сбое API заказ остаётся в очереди и повторяется на следующем проходе.
       const assemblyDone = stage === 3 || stage === 5;
-      if (prev === 2 && assemblyDone) maxShipmentSumPending.add(o.id);
+      if (assemblyDone && hasCourierCard) maxShipmentSumPending.add(o.id);
       if (!assemblyDone) maxShipmentSumPending.delete(o.id);
       if (maxShipmentSumPending.has(o.id)) {
         try {
